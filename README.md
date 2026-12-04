@@ -81,6 +81,10 @@ node rpm-proxy.mjs \
 - **Upstream 429** → shared cooldown (`Retry-After`, else exponential backoff) and
   the request is transparently re-queued, up to `--max-retries`, so pi never sees
   the 429. If retries run out, the last 429 is passed through.
+- **Empty completions** → a successful (2xx) non-streaming response whose completion
+  carries no content (empty `choices`, or choices with no text, no content parts,
+  and no tool calls) is retried once on the same model; if the retry is also empty,
+  an explicit error is returned (`502 rpm_proxy_empty_completion`).
 - **Client disconnects** (Esc, pi timeout, kill) cancel the queued reservation and
   abort the upstream request.
 - **Streaming (SSE)** is piped through unbuffered. The `Authorization` header is

@@ -351,6 +351,32 @@ export function startProxy(opts = {}) {
     }
   }
 
+  // Check if a successful completion response carries no content
+  // Works for any OpenAI-compatible response: empty choices, or choices with no text, no content parts, no tool calls
+  // Only applies to responses that have a "choices" field (chat completions, completions)
+  function isEmptyCompletion(body) {
+    if (!body || body.length === 0) return true;
+    try {
+      const parsed = JSON.parse(body.toString());
+      // Only check for empty completion if this is a completion response (has choices field)
+      if (!("choices" in parsed)) return false;
+      const choices = parsed.choices;
+      if (!Array.isArray(choices) || choices.length === 0) return true;
+      for (const choice of choices) {
+        const message = choice.message ?? choice.delta;
+        if (!message) continue;
+        const content = message.content;
+        if (typeof content === "string" && content.length > 0) return false;
+        if (Array.isArray(content) && content.some((part) => part.type === "text" && part.text?.length > 0)) return false;
+        const toolCalls = message.tool_calls;
+        if (Array.isArray(toolCalls) && toolCalls.length > 0) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   const log = (msg) => !cfg.quiet && console.log(`${C.dim}${formatTime()}${C.reset} ${msg}`);
 
   function forward(method, pathAndQuery, headers, body, signal) {
@@ -448,6 +474,8 @@ export function startProxy(opts = {}) {
     // Log request received
     log(`${C.blue}REQUEST${C.reset} ${C.bold}${reqId}${C.reset} ${C.cyan}${req.method}${C.reset} ${C.bold}${url.split("?")[0]}${C.reset}${reqModel ? ` ${C.magenta}model=${reqModel}${C.reset}` : ""}`);
 
+    let emptyCompletionRetried = false;
+
     try {
       for (let attempt = 0; ; attempt++) {
         attempts = attempt + 1;
@@ -521,6 +549,72 @@ export function startProxy(opts = {}) {
           }
         }
 
+        const contentType = up.headers["content-type"] || "";
+        const isStreaming = contentType.includes("text/event-stream");
+        const isSuccess = up.statusCode >= 200 && up.statusCode < 300;
+
+        // For non-streaming successful responses, buffer and check for empty completion
+        if (!isStreaming && isSuccess) {
+          const chunks = [];
+          for await (const chunk of up) chunks.push(chunk);
+          const fullBody = Buffer.concat(chunks);
+
+          if (isEmptyCompletion(fullBody)) {
+            if (!emptyCompletionRetried) {
+              emptyCompletionRetried = true;
+              const snapEmpty = limiter.snapshot();
+              log(`${C.yellow}EMPTY ${C.reset}${tag} ${C.yellow}empty completion${C.reset} — retrying once | window: ${snapEmpty.used}/${snapEmpty.limit} (${snapEmpty.utilizationPct}%) | avail: ${snapEmpty.available} | queued: ${snapEmpty.queued}`);
+              await drainResponse(up);
+              releaseSequential?.();
+              releaseSequential = null;
+              continue;
+            } else {
+              const snapEmpty = limiter.snapshot();
+              log(`${C.red}EMPTY ${C.reset}${tag} ${C.red}empty completion on retry${C.reset} — returning error | window: ${snapEmpty.used}/${snapEmpty.limit} (${snapEmpty.utilizationPct}%) | avail: ${snapEmpty.available} | queued: ${snapEmpty.queued}`);
+              await drainResponse(up);
+              releaseSequential?.();
+              sendJson(res, 502, { error: { message: "rpm-proxy: upstream returned empty completion", type: "rpm_proxy_empty_completion" } });
+              return;
+            }
+          }
+
+          // Not empty — forward the buffered response
+          const h = {};
+          for (const [k, v] of Object.entries(up.headers)) if (!HOP.has(k.toLowerCase())) h[k] = v;
+          h["x-rpm-proxy-wait-ms"] = String(waited);
+          h["x-rpm-proxy-attempts"] = String(attempts);
+          try {
+            res.writeHead(up.statusCode ?? 502, h);
+            res.flushHeaders();
+          } catch (e) {
+            throw e;
+          }
+
+          if (releaseSequential) {
+            const release = releaseSequential;
+            releaseSequential = null;
+            release();
+          }
+
+          const snap = limiter.snapshot();
+          const statusColor = C.green;
+          const ttfb = Date.now() - t0 - waited;
+          let resModel = null;
+
+          try {
+            const parsed = JSON.parse(fullBody.toString());
+            resModel = parsed.model ?? null;
+          } catch { }
+
+          const modelStr = resModel ? ` ${C.magenta}model=${resModel}${C.reset}` : "";
+          const totalTime = Date.now() - t0;
+          log(`${C.green}RESPONSE${C.reset} ${C.bold}${reqId}${C.reset} ${statusColor}${up.statusCode}${C.reset} wait=${C.bold}${waited}ms${C.reset}${counted && cfg.staggerMs > 0 ? ` stagger=${cfg.staggerMs}ms` : ""} attempts=${attempts} ${C.blue}ttfb${C.reset}=${C.bold}${ttfb / 1000}s${C.reset} ${C.blue}total${C.reset}=${C.bold}${totalTime / 1000}s${C.reset}${modelStr} | window: ${snap.used}/${snap.limit} (${snap.utilizationPct}%) | avail: ${snap.available} | queued: ${snap.queued}`);
+
+          res.end(fullBody);
+          return;
+        }
+
+        // Streaming or non-success: pass through unchanged
         const h = {};
         for (const [k, v] of Object.entries(up.headers)) if (!HOP.has(k.toLowerCase())) h[k] = v;
         h["x-rpm-proxy-wait-ms"] = String(waited);
@@ -548,16 +642,11 @@ export function startProxy(opts = {}) {
         let responseChunks = [];
         let responseEnded = false;
 
-        // Extract model from response body (non-streaming: buffer; streaming: first chunk)
-        const contentType = up.headers["content-type"] || "";
-        const isStreaming = contentType.includes("text/event-stream");
-
         const modelExtractor = (chunk) => {
           if (resModel) return;
           try {
             const text = chunk.toString();
             if (isStreaming) {
-              // SSE format: data: {...}\n\n
               for (const line of text.split("\n")) {
                 const trimmed = line.trim();
                 if (trimmed.startsWith("data: ")) {
